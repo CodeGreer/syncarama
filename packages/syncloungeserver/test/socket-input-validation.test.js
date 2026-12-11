@@ -205,3 +205,197 @@ test('malformed nominations and ballots are rejected and valid poll actions stil
   assert.equal(runoff.activePoll.candidates.length, 3);
   await assertHealthy();
 });
+
+const changePollState = (sender, observer, eventName, data) => {
+  const state = waitForEvent(observer, 'movieNightState');
+  sender.emit(eventName, data);
+  return state;
+};
+
+const setupApprovalPoll = async (t, roomId) => {
+  const connectToRoom = async () => {
+    const socket = await connect();
+    t.after(() => socket.disconnect());
+    await join(socket, roomId);
+    return socket;
+  };
+
+  const host = await connectToRoom();
+  const voter = await connectToRoom();
+  const otherVoter = await connectToRoom();
+
+  for (const title of ['First pick', 'Second pick', 'Third pick']) {
+    await changePollState(host, host, 'movieNightAddNomination', { title });
+  }
+  const opened = await changePollState(host, host, 'movieNightStartApprovalPollFromNominations');
+  const [first, second, third] = opened.activePoll.candidates;
+  const approve = (socket, candidate) => changePollState(socket, host, 'movieNightSetPollApproval', {
+    candidateId: candidate.id, approved: true,
+  });
+  await approve(otherVoter, second);
+  const voted = await approve(voter, third);
+  // The chat marker arrives after the earlier poll broadcasts on this socket.
+  const ready = waitForEvent(otherVoter, 'newMessage');
+  host.emit('sendMessage', 'Ballots are ready');
+  await ready;
+  assert.deepEqual(voted.activePoll.votesBySocketId, {
+    [otherVoter.id]: [second.id],
+    [voter.id]: [third.id],
+  });
+
+  return {
+    host, voter, otherVoter, connectToRoom, approve, first, second, third, voted,
+  };
+};
+
+for (const departure of ['disconnect', 'room switch', 'kick']) {
+  test(`an open ballot is removed and broadcast after ${departure}`, async (t) => {
+    const {
+      host, voter, otherVoter, connectToRoom, approve, second, third, voted,
+    } = await setupApprovalPoll(t, `open-ballot-${departure}`);
+    const oldId = voter.id;
+    const hostUpdate = waitForEvent(host, 'movieNightState');
+    const otherVoterUpdate = waitForEvent(otherVoter, 'movieNightState');
+
+    if (departure === 'disconnect') {
+      voter.disconnect();
+    } else if (departure === 'room switch') {
+      const newRoom = await join(voter, 'ballot-switch-destination');
+      assert.equal(newRoom.movieNight.activePoll, null);
+    } else {
+      const kicked = waitForEvent(voter, 'kicked');
+      const disconnected = waitForEvent(voter, 'disconnect');
+      host.emit('kick', oldId);
+      await kicked;
+      await disconnected;
+    }
+
+    const expected = {
+      ...voted,
+      activePoll: { ...voted.activePoll, votesBySocketId: { [otherVoter.id]: [second.id] } },
+    };
+    assert.deepEqual(await Promise.all([hostUpdate, otherVoterUpdate]), [expected, expected]);
+
+    if (departure === 'disconnect') {
+      const reconnected = await connectToRoom();
+      assert.notEqual(reconnected.id, oldId);
+      const revoted = await approve(reconnected, third);
+      assert.deepEqual(revoted.activePoll.votesBySocketId, {
+        [otherVoter.id]: [second.id],
+        [reconnected.id]: [third.id],
+      });
+    }
+  });
+}
+
+test('a room can be recreated after its only voter disconnects', async (t) => {
+  const roomId = 'last-voter-departure';
+  const host = await connect();
+  t.after(() => host.disconnect());
+  const initial = await join(host, roomId);
+
+  await changePollState(host, host, 'movieNightAddNomination', { title: 'Only pick' });
+  const opened = await changePollState(host, host, 'movieNightStartApprovalPollFromNominations');
+  assert.equal(opened.activePoll.status, 'open');
+  const candidateId = opened.activePoll.candidates[0].id;
+  const voted = await changePollState(host, host, 'movieNightSetPollApproval', {
+    candidateId, approved: true,
+  });
+  assert.deepEqual(voted.activePoll.votesBySocketId, { [host.id]: [candidateId] });
+
+  host.disconnect();
+  await assertHealthy();
+
+  const replacement = await connect();
+  t.after(() => replacement.disconnect());
+  const recreated = await join(replacement, roomId);
+  assert.equal(recreated.hostId, replacement.id);
+  assert.deepEqual(recreated.users, {});
+  assert.deepEqual(recreated.movieNight, initial.movieNight);
+  await assertHealthy();
+});
+
+test('departures preserve closed ballots and their runoff ranking', async (t) => {
+  const {
+    host, voter, otherVoter, approve, first, third,
+  } = await setupApprovalPoll(t, 'closed-ballot-departure');
+  await approve(host, first);
+  await approve(otherVoter, third);
+  const closed = await changePollState(host, host, 'movieNightClosePoll');
+  assert.equal(closed.activePoll.status, 'closed');
+
+  const left = waitForEvent(host, 'userLeft');
+  voter.disconnect();
+  await left;
+  const observer = await connect();
+  t.after(() => observer.disconnect());
+  // A fresh join receives the authoritative closed result after the departure.
+  assert.deepEqual((await join(observer, 'closed-ballot-departure')).movieNight, closed);
+
+  const runoff = await changePollState(host, observer, 'movieNightStartPollRunoff', { limit: 2 });
+  assert.equal(runoff.activePoll.sourcePollId, closed.activePoll.id);
+  assert.deepEqual(runoff.activePoll.candidates.map(({ id }) => id), [third.id, first.id]);
+  assert.deepEqual(runoff.activePoll.votesBySocketId, {});
+  assert.deepEqual(runoff.nominations, closed.nominations);
+});
+
+test('host departure transfers playlist control and a rejoin does not reclaim it', async (t) => {
+  const roomId = 'host-succession';
+  const unrelatedRoomId = 'host-succession-unrelated';
+  const host = await connect();
+  t.after(() => host.disconnect());
+  const originalHostId = host.id;
+  assert.equal((await join(host, roomId)).hostId, originalHostId);
+
+  const participant = await connect();
+  t.after(() => participant.disconnect());
+  assert.equal((await join(participant, roomId)).hostId, originalHostId);
+
+  const unrelatedHost = await connect();
+  t.after(() => unrelatedHost.disconnect());
+  await join(unrelatedHost, unrelatedRoomId);
+  const unrelatedUpdate = waitForEvent(unrelatedHost, 'movieNightState');
+  unrelatedHost.emit('movieNightAddPlaylistItem', {
+    title: 'Unrelated pick', type: 'movie', playlistKey: 'unrelated-pick',
+  });
+  const unrelatedState = await unrelatedUpdate;
+  assert.equal(unrelatedState.playlist[0].title, 'Unrelated pick');
+
+  const playlistUpdate = waitForEvent(participant, 'movieNightState');
+  host.emit('movieNightAddPlaylistItem', {
+    title: 'Host pick', type: 'movie', playlistKey: 'host-pick',
+  });
+  const { playlist } = await playlistUpdate;
+  assert.deepEqual(playlist.map(({ title }) => title), ['Host pick']);
+
+  const departure = waitForEvent(participant, 'userLeft');
+  host.disconnect();
+  assert.deepEqual(await departure, { id: originalHostId, newHostId: participant.id });
+
+  const visibilityUpdate = waitForEvent(participant, 'movieNightState');
+  participant.emit('movieNightSetPlaylistVisibility', 'public');
+  const successorState = await visibilityUpdate;
+  assert.equal(successorState.playlistVisibility, 'public');
+  assert.deepEqual(successorState.playlist, playlist);
+
+  const returningHost = await connect();
+  t.after(() => returningHost.disconnect());
+  assert.notEqual(returningHost.id, originalHostId);
+  const rejoined = await join(returningHost, roomId);
+  assert.equal(rejoined.hostId, participant.id);
+  assert.deepEqual(rejoined.movieNight, successorState);
+
+  const rejected = waitForEvent(returningHost, 'disconnect');
+  returningHost.emit('movieNightClearPlaylist');
+  await rejected;
+
+  const observer = await connect();
+  t.after(() => observer.disconnect());
+  const afterRejectedEdit = await join(observer, roomId);
+  assert.equal(afterRejectedEdit.hostId, participant.id);
+  assert.deepEqual(afterRejectedEdit.movieNight, successorState);
+
+  const unrelatedSnapshot = await join(observer, unrelatedRoomId);
+  assert.equal(unrelatedSnapshot.hostId, unrelatedHost.id);
+  assert.deepEqual(unrelatedSnapshot.movieNight, unrelatedState);
+});
