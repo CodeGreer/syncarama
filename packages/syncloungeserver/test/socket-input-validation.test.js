@@ -288,6 +288,33 @@ for (const departure of ['disconnect', 'room switch', 'kick']) {
   });
 }
 
+test('a room can be recreated after its only voter disconnects', async (t) => {
+  const roomId = 'last-voter-departure';
+  const host = await connect();
+  t.after(() => host.disconnect());
+  const initial = await join(host, roomId);
+
+  await changePollState(host, host, 'movieNightAddNomination', { title: 'Only pick' });
+  const opened = await changePollState(host, host, 'movieNightStartApprovalPollFromNominations');
+  assert.equal(opened.activePoll.status, 'open');
+  const candidateId = opened.activePoll.candidates[0].id;
+  const voted = await changePollState(host, host, 'movieNightSetPollApproval', {
+    candidateId, approved: true,
+  });
+  assert.deepEqual(voted.activePoll.votesBySocketId, { [host.id]: [candidateId] });
+
+  host.disconnect();
+  await assertHealthy();
+
+  const replacement = await connect();
+  t.after(() => replacement.disconnect());
+  const recreated = await join(replacement, roomId);
+  assert.equal(recreated.hostId, replacement.id);
+  assert.deepEqual(recreated.users, {});
+  assert.deepEqual(recreated.movieNight, initial.movieNight);
+  await assertHealthy();
+});
+
 test('departures preserve closed ballots and their runoff ranking', async (t) => {
   const {
     host, voter, otherVoter, approve, first, third,
