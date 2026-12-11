@@ -311,3 +311,64 @@ test('departures preserve closed ballots and their runoff ranking', async (t) =>
   assert.deepEqual(runoff.activePoll.votesBySocketId, {});
   assert.deepEqual(runoff.nominations, closed.nominations);
 });
+
+test('host departure transfers playlist control and a rejoin does not reclaim it', async (t) => {
+  const roomId = 'host-succession';
+  const unrelatedRoomId = 'host-succession-unrelated';
+  const host = await connect();
+  t.after(() => host.disconnect());
+  const originalHostId = host.id;
+  assert.equal((await join(host, roomId)).hostId, originalHostId);
+
+  const participant = await connect();
+  t.after(() => participant.disconnect());
+  assert.equal((await join(participant, roomId)).hostId, originalHostId);
+
+  const unrelatedHost = await connect();
+  t.after(() => unrelatedHost.disconnect());
+  await join(unrelatedHost, unrelatedRoomId);
+  const unrelatedUpdate = waitForEvent(unrelatedHost, 'movieNightState');
+  unrelatedHost.emit('movieNightAddPlaylistItem', {
+    title: 'Unrelated pick', type: 'movie', playlistKey: 'unrelated-pick',
+  });
+  const unrelatedState = await unrelatedUpdate;
+  assert.equal(unrelatedState.playlist[0].title, 'Unrelated pick');
+
+  const playlistUpdate = waitForEvent(participant, 'movieNightState');
+  host.emit('movieNightAddPlaylistItem', {
+    title: 'Host pick', type: 'movie', playlistKey: 'host-pick',
+  });
+  const { playlist } = await playlistUpdate;
+  assert.deepEqual(playlist.map(({ title }) => title), ['Host pick']);
+
+  const departure = waitForEvent(participant, 'userLeft');
+  host.disconnect();
+  assert.deepEqual(await departure, { id: originalHostId, newHostId: participant.id });
+
+  const visibilityUpdate = waitForEvent(participant, 'movieNightState');
+  participant.emit('movieNightSetPlaylistVisibility', 'public');
+  const successorState = await visibilityUpdate;
+  assert.equal(successorState.playlistVisibility, 'public');
+  assert.deepEqual(successorState.playlist, playlist);
+
+  const returningHost = await connect();
+  t.after(() => returningHost.disconnect());
+  assert.notEqual(returningHost.id, originalHostId);
+  const rejoined = await join(returningHost, roomId);
+  assert.equal(rejoined.hostId, participant.id);
+  assert.deepEqual(rejoined.movieNight, successorState);
+
+  const rejected = waitForEvent(returningHost, 'disconnect');
+  returningHost.emit('movieNightClearPlaylist');
+  await rejected;
+
+  const observer = await connect();
+  t.after(() => observer.disconnect());
+  const afterRejectedEdit = await join(observer, roomId);
+  assert.equal(afterRejectedEdit.hostId, participant.id);
+  assert.deepEqual(afterRejectedEdit.movieNight, successorState);
+
+  const unrelatedSnapshot = await join(observer, unrelatedRoomId);
+  assert.equal(unrelatedSnapshot.hostId, unrelatedHost.id);
+  assert.deepEqual(unrelatedSnapshot.movieNight, unrelatedState);
+});
